@@ -26,16 +26,19 @@ package org.jenkinsci.plugins.workflow.libs;
 
 import com.cloudbees.hudson.plugins.folder.Folder;
 
+import hudson.EnvVars;
 import hudson.ExtensionList;
 import hudson.FilePath;
 import hudson.model.Job;
 import hudson.model.Result;
+import hudson.model.TaskListener;
 import hudson.model.queue.QueueTaskFuture;
 import hudson.plugins.git.BranchSpec;
 import hudson.plugins.git.GitSCM;
 import hudson.plugins.git.UserRemoteConfig;
 import hudson.scm.ChangeLogSet;
 import hudson.slaves.WorkspaceList;
+import hudson.util.FormValidation;
 import java.time.ZonedDateTime;
 import java.util.Collection;
 import java.util.Collections;
@@ -55,7 +58,9 @@ import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.job.WorkflowRun;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -588,6 +593,65 @@ class LibraryAdderTest {
         b = r.assertBuildStatus(Result.FAILURE, p.scheduleBuild2(0));
         r.assertLogContains("Caching library global@master:libs/lib3/", b);
         r.assertLogContains("Library global@master:libs/lib3/ is empty after retrieval in job p. Cleaning up cache directory.", b);
+    }
+
+    @Issue("https://github.com/jenkinsci/pipeline-groovy-lib-plugin/issues/272")
+    @Test
+    void posixCompliantLibraryVersionEnvVars() throws Exception {
+        sampleRepo1.init();
+        sampleRepo1.write("src/pkg/Lib.groovy", "package pkg; class Lib {static String CONST = 'v1'}");
+        sampleRepo1.git("add", "src");
+        sampleRepo1.git("commit", "--message=init");
+
+        LibraryConfiguration dottedAndHyphenated = new LibraryConfiguration(
+                "my-cool.lib",
+                new SCMRetriever(new GitSCM(
+                        Collections.singletonList(new UserRemoteConfig(sampleRepo1.fileUrl(), null, null, null)),
+                        Collections.singletonList(new BranchSpec("${library_my_cool_lib_version}")),
+                        null,
+                        null,
+                        Collections.emptyList())));
+        dottedAndHyphenated.setDefaultVersion("master");
+        dottedAndHyphenated.setImplicit(true);
+        GlobalLibraries.get().setLibraries(Collections.singletonList(dottedAndHyphenated));
+
+        WorkflowJob p = r.jenkins.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition(
+                "@Library('my-cool.lib@master') import pkg.Lib\n"
+                        + "echo \"CONST=${Lib.CONST} ENV=${env.library_my_cool_lib_version}\"",
+                true));
+        WorkflowRun b = r.buildAndAssertSuccess(p);
+        r.assertLogContains("CONST=v1 ENV=master", b);
+
+        EnvVars envs = b.getEnvironment(TaskListener.NULL);
+        assertEquals("master", envs.get("library_my_cool_lib_version"));
+        assertFalse(envs.containsKey("library.my-cool.lib.version"));
+        for (String key : envs.keySet()) {
+            if (key.startsWith("library")) {
+                assertTrue(key.matches("[a-zA-Z_][a-zA-Z0-9_]*"), "Non-POSIX env var key: " + key);
+            }
+        }
+
+        // Form validation accepts both the new POSIX variable and the legacy dotted variable.
+        SCMRetriever legacyConfigured = new SCMRetriever(new GitSCM(
+                Collections.singletonList(new UserRemoteConfig(sampleRepo1.fileUrl(), null, null, null)),
+                Collections.singletonList(new BranchSpec("${library.my-cool.lib.version}")),
+                null,
+                null,
+                Collections.emptyList()));
+        assertEquals(FormValidation.Kind.OK, legacyConfigured.validateVersion("my-cool.lib", "master", p).kind);
+        assertEquals(
+                FormValidation.Kind.OK,
+                ((SCMRetriever) dottedAndHyphenated.getRetriever())
+                        .validateVersion("my-cool.lib", "master", p)
+                        .kind);
+        SCMRetriever missingVar = new SCMRetriever(new GitSCM(
+                Collections.singletonList(new UserRemoteConfig(sampleRepo1.fileUrl(), null, null, null)),
+                Collections.singletonList(new BranchSpec("master")),
+                null,
+                null,
+                Collections.emptyList()));
+        assertEquals(FormValidation.Kind.WARNING, missingVar.validateVersion("my-cool.lib", "master", p).kind);
     }
 }
 
