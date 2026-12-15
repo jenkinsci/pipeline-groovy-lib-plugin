@@ -46,7 +46,7 @@ import org.kohsuke.stapler.export.ExportedBean;
 public class LibrariesAction extends InvisibleAction {
 
     private static final Pattern NON_POSIX_ENV_VAR_CHARS = Pattern.compile("[^a-zA-Z0-9_]");
-    private static final ThreadLocal<Integer> LEGACY_SCM_INTERPOLATION_DEPTH = ThreadLocal.withInitial(() -> 0);
+    private static final ThreadLocal<Integer> LEGACY_SCM_INTERPOLATION_DEPTH = new ThreadLocal<>();
 
     interface Scope extends AutoCloseable {
         @Override
@@ -54,9 +54,11 @@ public class LibrariesAction extends InvisibleAction {
     }
 
     static Scope withLegacyEnvVars() {
-        LEGACY_SCM_INTERPOLATION_DEPTH.set(LEGACY_SCM_INTERPOLATION_DEPTH.get() + 1);
+        Integer depth = LEGACY_SCM_INTERPOLATION_DEPTH.get();
+        LEGACY_SCM_INTERPOLATION_DEPTH.set((depth != null ? depth : 0) + 1);
         return () -> {
-            int remaining = LEGACY_SCM_INTERPOLATION_DEPTH.get() - 1;
+            Integer current = LEGACY_SCM_INTERPOLATION_DEPTH.get();
+            int remaining = (current != null ? current : 0) - 1;
             if (remaining <= 0) {
                 LEGACY_SCM_INTERPOLATION_DEPTH.remove();
             } else {
@@ -89,7 +91,8 @@ public class LibrariesAction extends InvisibleAction {
         @Override public void buildEnvironmentFor(Run r, EnvVars envs, TaskListener listener) throws IOException, InterruptedException {
             LibrariesAction action = r.getAction(LibrariesAction.class);
             if (action != null) {
-                boolean includeLegacy = LEGACY_SCM_INTERPOLATION_DEPTH.get() > 0
+                Integer depth = LEGACY_SCM_INTERPOLATION_DEPTH.get();
+                boolean includeLegacy = (depth != null && depth > 0)
                         || SystemProperties.getBoolean(LibrariesAction.class.getName() + ".LEGACY_ENV_VARS");
                 for (LibraryRecord library : action.libraries) {
                     envs.put(envVarName(library.name), library.version);

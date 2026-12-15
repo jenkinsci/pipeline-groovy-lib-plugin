@@ -652,6 +652,39 @@ class LibraryAdderTest {
                 null,
                 Collections.emptyList()));
         assertEquals(FormValidation.Kind.WARNING, missingVar.validateVersion("my-cool.lib", "master", p).kind);
+
+        // Legacy interpolation remains functional during SCMRetriever checkout, and nested scopes stay isolated.
+        SCMRetriever legacyDottedConfigured = new SCMRetriever(new GitSCM(
+                Collections.singletonList(new UserRemoteConfig(sampleRepo1.fileUrl(), null, null, null)),
+                Collections.singletonList(new BranchSpec("${library.my.lib.version}")),
+                null,
+                null,
+                Collections.emptyList()));
+        LibraryConfiguration legacyLib = new LibraryConfiguration("my.lib", legacyDottedConfigured);
+        legacyLib.setDefaultVersion("master");
+        legacyLib.setImplicit(true);
+        GlobalLibraries.get().setLibraries(Collections.singletonList(legacyLib));
+        WorkflowJob pLegacy = r.jenkins.createProject(WorkflowJob.class, "p-legacy");
+        pLegacy.setDefinition(new CpsFlowDefinition("echo \"CONST=${pkg.Lib.CONST}\"", true));
+        WorkflowRun bLegacy = r.buildAndAssertSuccess(pLegacy);
+        r.assertLogContains("CONST=v1", bLegacy);
+
+        // Nested withLegacyEnvVars scopes and system property opt-in.
+        try (LibrariesAction.Scope outer = LibrariesAction.withLegacyEnvVars()) {
+            try (LibrariesAction.Scope inner = LibrariesAction.withLegacyEnvVars()) {
+                assertTrue(bLegacy.getEnvironment(TaskListener.NULL).containsKey("library.my.lib.version"));
+            }
+            assertTrue(bLegacy.getEnvironment(TaskListener.NULL).containsKey("library.my.lib.version"));
+        }
+        assertFalse(bLegacy.getEnvironment(TaskListener.NULL).containsKey("library.my.lib.version"));
+
+        String legacyProp = LibrariesAction.class.getName() + ".LEGACY_ENV_VARS";
+        System.setProperty(legacyProp, "true");
+        try {
+            assertEquals("master", bLegacy.getEnvironment(TaskListener.NULL).get("library.my.lib.version"));
+        } finally {
+            System.clearProperty(legacyProp);
+        }
     }
 }
 
