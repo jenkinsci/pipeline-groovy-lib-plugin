@@ -669,9 +669,12 @@ class LibraryAdderTest {
         WorkflowRun bLegacy = r.buildAndAssertSuccess(pLegacy);
         r.assertLogContains("CONST=v1", bLegacy);
 
-        // Nested withLegacyEnvVars scopes and system property opt-in.
+        // Nested withLegacyEnvVars scopes, idempotent close, and system property opt-in.
         try (LibrariesAction.Scope outer = LibrariesAction.withLegacyEnvVars()) {
-            try (LibrariesAction.Scope inner = LibrariesAction.withLegacyEnvVars()) {
+            LibrariesAction.Scope inner = LibrariesAction.withLegacyEnvVars();
+            try (inner) {
+                assertTrue(bLegacy.getEnvironment(TaskListener.NULL).containsKey("library.my.lib.version"));
+                inner.close();
                 assertTrue(bLegacy.getEnvironment(TaskListener.NULL).containsKey("library.my.lib.version"));
             }
             assertTrue(bLegacy.getEnvironment(TaskListener.NULL).containsKey("library.my.lib.version"));

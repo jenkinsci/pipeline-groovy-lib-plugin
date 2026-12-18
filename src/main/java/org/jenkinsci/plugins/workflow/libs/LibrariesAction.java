@@ -34,6 +34,7 @@ import hudson.model.TaskListener;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import jenkins.util.SystemProperties;
 import org.kohsuke.stapler.export.Exported;
@@ -56,13 +57,15 @@ public class LibrariesAction extends InvisibleAction {
     static Scope withLegacyEnvVars() {
         Integer depth = LEGACY_SCM_INTERPOLATION_DEPTH.get();
         LEGACY_SCM_INTERPOLATION_DEPTH.set((depth != null ? depth : 0) + 1);
+        AtomicBoolean closed = new AtomicBoolean();
         return () -> {
-            Integer current = LEGACY_SCM_INTERPOLATION_DEPTH.get();
-            int remaining = (current != null ? current : 0) - 1;
-            if (remaining <= 0) {
-                LEGACY_SCM_INTERPOLATION_DEPTH.remove();
-            } else {
-                LEGACY_SCM_INTERPOLATION_DEPTH.set(remaining);
+            if (closed.compareAndSet(false, true)) {
+                int remaining = LEGACY_SCM_INTERPOLATION_DEPTH.get() - 1;
+                if (remaining == 0) {
+                    LEGACY_SCM_INTERPOLATION_DEPTH.remove();
+                } else {
+                    LEGACY_SCM_INTERPOLATION_DEPTH.set(remaining);
+                }
             }
         };
     }
@@ -91,8 +94,7 @@ public class LibrariesAction extends InvisibleAction {
         @Override public void buildEnvironmentFor(Run r, EnvVars envs, TaskListener listener) throws IOException, InterruptedException {
             LibrariesAction action = r.getAction(LibrariesAction.class);
             if (action != null) {
-                Integer depth = LEGACY_SCM_INTERPOLATION_DEPTH.get();
-                boolean includeLegacy = (depth != null && depth > 0)
+                boolean includeLegacy = LEGACY_SCM_INTERPOLATION_DEPTH.get() != null
                         || SystemProperties.getBoolean(LibrariesAction.class.getName() + ".LEGACY_ENV_VARS");
                 for (LibraryRecord library : action.libraries) {
                     envs.put(envVarName(library.name), library.version);
