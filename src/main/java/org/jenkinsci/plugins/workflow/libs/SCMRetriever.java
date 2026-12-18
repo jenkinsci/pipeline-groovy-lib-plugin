@@ -62,12 +62,16 @@ public class SCMRetriever extends SCMBasedRetriever {
     }
 
     @Override protected void retrieve3(LibraryRecord record, boolean changelog, FilePath target, Run<?, ?> run, TaskListener listener) throws Exception {
-        doRetrieve(record.getName(), changelog, scm, target, run, listener, record);
+        try (LibrariesAction.Scope ignored = LibrariesAction.withLegacyEnvVars()) {
+            doRetrieve(record.getName(), changelog, scm, target, run, listener, record);
+        }
     }
     
     @Override public FormValidation validateVersion(String name, String version, Item context) {
-        if (!Items.XSTREAM2.toXML(scm).contains("${library." + name + ".version}")) {
-            return FormValidation.warningWithMarkup("When using <b>" + getDescriptor().getDisplayName() + "</b>, you will need to include <code>${library." + Util.escape(name) + ".version}</code> in the SCM configuration somewhere.");
+        String xml = Items.XSTREAM2.toXML(scm);
+        String envVar = LibrariesAction.envVarName(name);
+        if (!xml.contains("${" + envVar + "}") && !xml.contains("${library." + name + ".version}")) {
+            return FormValidation.warningWithMarkup("When using <b>" + getDescriptor().getDisplayName() + "</b>, you will need to include <code>${" + Util.escape(envVar) + "}</code> in the SCM configuration somewhere.");
         }
         return FormValidation.okWithMarkup("Cannot validate default version with legacy SCM plugins via <b>" + getDescriptor().getDisplayName() + "</b>. Use " +
             Jenkins.get().getDescriptorByType(SCMSourceRetriever.DescriptorImpl.class).getDisplayName() + " if available.");
