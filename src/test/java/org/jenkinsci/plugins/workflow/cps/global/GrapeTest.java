@@ -36,6 +36,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.List;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -46,6 +47,7 @@ import org.apache.ivy.core.report.ResolveReport;
 import org.apache.ivy.core.resolve.ResolveOptions;
 import org.apache.ivy.core.settings.IvySettings;
 import org.apache.ivy.plugins.resolver.ChainResolver;
+import org.apache.ivy.plugins.resolver.DependencyResolver;
 import org.apache.ivy.plugins.resolver.IBiblioResolver;
 import org.jenkinsci.plugins.workflow.libs.LibraryRecord;
 
@@ -68,6 +70,7 @@ import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.junit.jupiter.BuildWatcherExtension;
 import org.jvnet.hudson.test.junit.jupiter.JenkinsSessionExtension;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -286,12 +289,70 @@ class GrapeTest {
         assertNotNull(succeeded.getAllArtifactsReports()[0].getLocalFile());
 
         story.then(j -> {
-            GrapeEngine engine = Grape.getInstance();
-            IvySettings runtimeSettings =
-                    (IvySettings) engine.getClass().getMethod("getSettings").invoke(engine);
-            ChainResolver resolver = assertInstanceOf(ChainResolver.class, runtimeSettings.getDefaultResolver());
-            assertTrue(resolver.isDual(), "GrapeHack should enable dual mode on the default ChainResolver");
+            assertTrue(getDefaultChainResolver().isDual(), "GrapeHack should enable dual mode on the default ChainResolver");
         });
+    }
+
+    @Test
+    void enableDualChainResolversHandlesNestedAlreadyDualAndErrors() {
+        IvySettings settings = new IvySettings();
+        ChainResolver innerAlreadyDual = new ChainResolver();
+        innerAlreadyDual.setName("inner");
+        innerAlreadyDual.setDual(true);
+
+        ChainResolver outer = new ChainResolver();
+        outer.setName("outer");
+        outer.add(innerAlreadyDual);
+        settings.addResolver(outer);
+        settings.setDefaultResolver("outer");
+
+        GrapeHack.enableDualChainResolvers(settings);
+        assertTrue(outer.isDual());
+        assertTrue(innerAlreadyDual.isDual());
+
+        // Calling again when all ChainResolvers already have dual enabled should remain a safe no-op.
+        GrapeHack.enableDualChainResolvers(settings);
+        assertTrue(outer.isDual());
+        assertTrue(innerAlreadyDual.isDual());
+
+        IvySettings failingSettings =
+                new IvySettings() {
+                    @Override
+                    public Collection<DependencyResolver> getResolvers() {
+                        throw new IllegalStateException("simulated failure");
+                    }
+                };
+        GrapeHack.enableDualChainResolvers(failingSettings);
+    }
+
+    @Test
+    void disableFlagsControlGrapeHackSettings() throws Exception {
+        boolean originalDisableNio = GrapeHack.DISABLE_NIO_FILE_LOCK;
+        boolean originalDisableDual = GrapeHack.DISABLE_DUAL_CHAIN_RESOLVER;
+        try {
+            assertFalse(runHackAndGetDefaultChainResolver(true, true).isDual());
+            assertTrue(runHackAndGetDefaultChainResolver(true, false).isDual());
+            assertFalse(runHackAndGetDefaultChainResolver(false, true).isDual());
+        } finally {
+            assertEquals(
+                    !originalDisableDual,
+                    runHackAndGetDefaultChainResolver(originalDisableNio, originalDisableDual).isDual());
+        }
+    }
+
+    private static ChainResolver runHackAndGetDefaultChainResolver(boolean disableNio, boolean disableDual)
+            throws Exception {
+        GrapeHack.DISABLE_NIO_FILE_LOCK = disableNio;
+        GrapeHack.DISABLE_DUAL_CHAIN_RESOLVER = disableDual;
+        GrapeHack.hack();
+        return getDefaultChainResolver();
+    }
+
+    private static ChainResolver getDefaultChainResolver() throws Exception {
+        GrapeEngine engine = Grape.getInstance();
+        IvySettings runtimeSettings =
+                (IvySettings) engine.getClass().getMethod("getSettings").invoke(engine);
+        return assertInstanceOf(ChainResolver.class, runtimeSettings.getDefaultResolver());
     }
 
     private static IvySettings createChainSettings(Path cacheDir, Path localM2, Path remoteRepo) throws IOException {
