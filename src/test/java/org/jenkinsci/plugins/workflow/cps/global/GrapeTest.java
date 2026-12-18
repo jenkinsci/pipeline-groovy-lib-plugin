@@ -24,13 +24,29 @@
 
 package org.jenkinsci.plugins.workflow.cps.global;
 
+import groovy.grape.Grape;
+import groovy.grape.GrapeEngine;
 import hudson.FilePath;
 import hudson.model.Result;
 import hudson.model.Run;
 import hudson.model.TaskListener;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+import org.apache.ivy.Ivy;
+import org.apache.ivy.core.module.descriptor.DefaultModuleDescriptor;
+import org.apache.ivy.core.module.id.ModuleRevisionId;
+import org.apache.ivy.core.report.ResolveReport;
+import org.apache.ivy.core.resolve.ResolveOptions;
+import org.apache.ivy.core.settings.IvySettings;
+import org.apache.ivy.plugins.resolver.ChainResolver;
+import org.apache.ivy.plugins.resolver.IBiblioResolver;
 import org.jenkinsci.plugins.workflow.libs.LibraryRecord;
 
 import jenkins.model.Jenkins;
@@ -45,11 +61,17 @@ import org.jenkinsci.plugins.workflow.libs.LibraryRetriever;
 import org.jenkinsci.plugins.workflow.test.steps.SemaphoreStep;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.junit.jupiter.BuildWatcherExtension;
 import org.jvnet.hudson.test.junit.jupiter.JenkinsSessionExtension;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Issue("JENKINS-26192")
 class GrapeTest {
@@ -228,5 +250,96 @@ class GrapeTest {
                 ScriptApproval.get().approveSignature("new org.apache.commons.collections.primitives.ArrayIntList");
                 j.assertLogContains("Annotation Grab cannot be used in the sandbox", j.assertBuildStatus(Result.FAILURE, p.scheduleBuild2(0)));
         });
+    }
+
+    @Test
+    void pomOnlyLocalM2FallsBackToRemoteResolver(@TempDir Path tempDir) throws Throwable {
+        Path localM2 = tempDir.resolve("m2");
+        Path remoteRepo = tempDir.resolve("remote");
+        String coordsPath = "com/example/sample/1.0";
+        String pomContent =
+                """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                  <modelVersion>4.0.0</modelVersion>
+                  <groupId>com.example</groupId>
+                  <artifactId>sample</artifactId>
+                  <version>1.0</version>
+                </project>
+                """;
+        Files.createDirectories(localM2.resolve(coordsPath));
+        Files.writeString(localM2.resolve(coordsPath).resolve("sample-1.0.pom"), pomContent, StandardCharsets.UTF_8);
+
+        Files.createDirectories(remoteRepo.resolve(coordsPath));
+        Files.writeString(remoteRepo.resolve(coordsPath).resolve("sample-1.0.pom"), pomContent, StandardCharsets.UTF_8);
+        Files.write(remoteRepo.resolve(coordsPath).resolve("sample-1.0.jar"), createMinimalJar());
+
+        // Without dual mode on a returnFirst ChainResolver, localm2 supplies the POM and fails to find the missing JAR.
+        IvySettings settings = createChainSettings(tempDir.resolve("cache"), localM2, remoteRepo);
+        ResolveReport failed = resolveSample(settings);
+        assertTrue(failed.hasError(), "Expected failure when localm2 has only POM without dual mode");
+
+        // GrapeHack.enableDualChainResolvers enables dual mode so artifact downloads fall back to the remote resolver.
+        GrapeHack.enableDualChainResolvers(settings);
+        assertTrue(((ChainResolver) settings.getDefaultResolver()).isDual());
+        ResolveReport succeeded = resolveSample(settings);
+        assertFalse(succeeded.hasError(), () -> "Unexpected errors: " + succeeded.getAllProblemMessages());
+        assertNotNull(succeeded.getAllArtifactsReports()[0].getLocalFile());
+
+        story.then(j -> {
+            GrapeEngine engine = Grape.getInstance();
+            IvySettings runtimeSettings =
+                    (IvySettings) engine.getClass().getMethod("getSettings").invoke(engine);
+            ChainResolver resolver = assertInstanceOf(ChainResolver.class, runtimeSettings.getDefaultResolver());
+            assertTrue(resolver.isDual(), "GrapeHack should enable dual mode on the default ChainResolver");
+        });
+    }
+
+    private static IvySettings createChainSettings(Path cacheDir, Path localM2, Path remoteRepo) throws IOException {
+        Files.createDirectories(cacheDir);
+        IvySettings settings = new IvySettings();
+        settings.setDefaultCache(cacheDir.toFile());
+        settings.setValidate(false);
+
+        IBiblioResolver local = new IBiblioResolver();
+        local.setName("localm2");
+        local.setM2compatible(true);
+        local.setRoot(localM2.toUri().toString());
+        local.setCheckmodified(true);
+
+        IBiblioResolver remote = new IBiblioResolver();
+        remote.setName("remote");
+        remote.setM2compatible(true);
+        remote.setRoot(remoteRepo.toUri().toString());
+
+        ChainResolver chain = new ChainResolver();
+        chain.setName("downloadGrapes");
+        chain.setReturnFirst(true);
+        chain.add(local);
+        chain.add(remote);
+
+        settings.addResolver(chain);
+        settings.setDefaultResolver("downloadGrapes");
+        return settings;
+    }
+
+    private static ResolveReport resolveSample(IvySettings settings) throws Exception {
+        DefaultModuleDescriptor md = DefaultModuleDescriptor.newCallerInstance(
+                ModuleRevisionId.newInstance("com.example", "sample", "1.0"),
+                new String[] {"default"},
+                true,
+                false);
+        ResolveOptions options = new ResolveOptions().setConfs(new String[] {"default"}).setValidate(false);
+        Ivy ivy = Ivy.newInstance(settings);
+        return ivy.resolve(md, options);
+    }
+
+    private static byte[] createMinimalJar() throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (JarOutputStream jos = new JarOutputStream(baos)) {
+            jos.putNextEntry(new JarEntry("sample.txt"));
+            jos.write("ok".getBytes(StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
+        return baos.toByteArray();
     }
 }
